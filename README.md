@@ -8,11 +8,20 @@ You will need to get [**Blender 3.6 or higher**](https://www.blender.org), insta
 load the addon into Blender by installing the zip file in Blender Preferences > Add-ons > Install,
 search for "eeVR" under the Community tab and click the checkbox to enable it.
 A eeVR panel will appear in the Properties' **Render tab**, FOV value adjustment, and buttons for rendering stills and animations.
-**The rendered images/image sequences will be stored in the same directory as the .blend file**.
+**The rendered images/image sequences will be stored at the path of the Output properties**.
 
 **NOTE** : The eeVR panel appears only when the render engine is EEVEE or WORKBENCH.
 
 ![Tool Panel](img/render-panel.jpg "Render Panel")
+
+### Rendering
+
+**Render Image** and **Render Animation** do not freeze Blender. Each view is drawn by Blender's own render job, and a progress bar with the remaining time is shown in the panel and the status bar.
+All input of the window is ignored meanwhile, press **Esc** to cancel. The 3D viewports are hidden to free their video memory and restored afterwards.
+
+- **Output** : The images are stored as set in the **Output** properties (path, `#` digits, file format), like Blender's own renders. A single image is stored in the same folder as `<blend name> <time>`. Video formats are not supported.
+- **Overwrite Existing Frames** : This is Blender's own option. Disable it to skip the frames that are already there, so that an interrupted render can be continued. Rendering is refused if the existing frames have another size. Other changes to the settings or the scene are not detected.
+- **Render in Separate Process (Keep Editing)** : Renders the animation in another Blender process, so that you can keep working. The file has to be saved, and it needs more video memory. The process keeps running when Blender is closed.
 
 ### Stitch Margin
 

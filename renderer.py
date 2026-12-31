@@ -1,8 +1,10 @@
 import bpy
 import os
-import time
+import struct
+import zlib
 import gpu
 import numpy as np
+from concurrent.futures import Future, ThreadPoolExecutor
 from math import sin, cos, tan, ceil, degrees, pi
 from datetime import datetime
 from gpu_extras.batch import batch_for_shader
@@ -252,9 +254,54 @@ void main() {
 }
 '''
 
+# What the generators of Renderer yield, besides None (a good moment to handle events) and futures to wait for
+RENDER = 'RENDER'
+
+
+def read_tga(path):
+    """ Read an uncompressed true color Targa file as float RGBA, bottom row first """
+    with open(path, 'rb') as f:
+        head = f.read(18)
+        width, height, bits, flags = struct.unpack('<HHBB', head[12:18])
+        channels = bits // 8
+        if head[1] != 0 or head[2] != 2 or channels not in (3, 4):
+            raise ValueError(f"Unexpected Targa format : {path}")
+        f.seek(18 + head[0])
+        src = np.fromfile(f, dtype=np.uint8, count=width * height * channels).reshape(height, width, channels)
+    if flags & 0x20:
+        src = src[::-1]
+    dst = np.ones((height, width, 4), dtype=np.float32)
+    for i, j in enumerate((2, 1, 0, 3)[:channels]):
+        np.multiply(src[..., j], 1 / 255, out=dst[..., i], casting='unsafe')
+    return dst
+
+
+def write_png(path, pixels, tags, level):
+    """ Write 8 bit pixels (bottom row first) as PNG. Needs no Blender API, so it can run in a thread """
+    height, width, channels = pixels.shape
+    rows = pixels[::-1].reshape(height, width * channels)
+    raw = np.empty((height, 1 + width * channels), dtype=np.uint8)
+    raw[:, 0] = 2  # filter type : difference to the row above
+    raw[0, 1:] = rows[0]
+    np.subtract(rows[1:], rows[:-1], out=raw[1:, 1:])
+
+    def chunk(name, data):
+        return struct.pack('>I', len(data)) + name + data + struct.pack('>I', zlib.crc32(data, zlib.crc32(name)))
+
+    header = struct.pack('>IIBBBBB', width, height, 8, 6 if channels == 4 else 2, 0, 0, 0)
+    data = zlib.compress(raw, level)
+    # write to a temporary name first, so an interrupted save never looks like a finished frame
+    partial = os.path.join(os.path.dirname(path), 'partial_' + os.path.basename(path))
+    with open(partial, 'wb') as f:
+        f.write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + tags)
+        f.write(chunk(b'IDAT', data))
+        f.write(chunk(b'IEND', b''))
+    os.replace(partial, path)
+
+
 class Renderer:
 
-    def __init__(self, context : bpy.types.Context, is_animation = False, folder = ''):
+    def __init__(self, context : bpy.types.Context, is_animation = False):
 
         # Check if the file is saved or not, can cause errors when not saved
         if not bpy.data.is_saved:
@@ -266,26 +313,17 @@ class Renderer:
         # Set internal variables for the class
         self.scene = context.scene
         # Get the file extension
-        self.fext = os.path.splitext(bpy.context.scene.render.frame_path(preview=True))[-1]
+        self.fext = os.path.splitext(context.scene.render.frame_path())[-1]
         self.fformat = bpy.context.scene.render.image_settings.file_format.format()
         self.color_mode = bpy.context.scene.render.image_settings.color_mode
         self.is_float = True if self.fformat in ['CINEON', 'DPX', 'OPEN_EXR_MULTILAYER', 'OPEN_EXR', 'HDR'] else False
         self.has_alpha = True if self.color_mode == 'RGBA' else False
-        # save original active object
-        self.viewlayer_active_object_origin = context.view_layer.objects.active
         # save original active camera handle
         self.camera_origin = context.scene.camera
         # create a new camera for rendering
-        bpy.ops.object.camera_add()
-        if context.object:
-            self.camera = context.object
-        else:
-            # camera_add in render contect don't set context.object by new camera...
-            if context.active_object and context.active_object.type == 'CAMERA':
-                self.camera = context.active_object
-            else:
-                raise PermissionError("Script cannot handle added temporal camera")
-        self.camera.name = 'eeVR_camera'
+        # without operators, because their result depends on the editor and tab they are called from
+        self.camera = bpy.data.objects.new('eeVR_camera', bpy.data.cameras.new('eeVR_camera'))
+        context.scene.collection.objects.link(self.camera)
         # set new cam active
         context.scene.camera = self.camera
         # set coordinates same as origin by using world matrix already transformed but not location or rotation
@@ -297,7 +335,6 @@ class Renderer:
         # transfer clip_start & clip_end parameter to new camera
         self.camera.data.clip_start = self.camera_origin.data.clip_start
         self.camera.data.clip_end = self.camera_origin.data.clip_end
-        self.path = bpy.path.abspath(context.preferences.filepaths.render_output_directory)
         self.tmpdir = bpy.path.abspath(context.preferences.filepaths.temporary_directory if context.preferences.filepaths.temporary_directory else
                                        bpy.app.tempdir)
         self.tmpfile_format = 'OPEN_EXR' if self.is_float else self.preferences.temporal_file_format
@@ -315,6 +352,12 @@ class Renderer:
         self.seamless = not (context.scene.render.use_multiview and h_fov > pi and props.appliesParallaxForSideAndBack)
 
         self.createdFiles = set()
+
+        # Reading, converting and saving images runs in threads, while Blender goes on with the next view or frame
+        self.threads = ThreadPoolExecutor(max_workers=3, thread_name_prefix='eeVR')
+        self.saving = None  # future of the last frame, if it is still being saved
+        self.saved = 0  # number of completely saved frames
+        self.on_view = None  # called after each rendered view
 
         # Calcurate dimension
         self.resolution_x_origin = self.scene.render.resolution_x
@@ -388,8 +431,6 @@ class Renderer:
 
         # Set the image name to the current time
         self.start_time = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
-        # get folder name from outside
-        self.folder_name = folder
 
         # Get initial camera and output information
         # now origin camera data not need store, and no more need to use empty as proxy
@@ -397,7 +438,9 @@ class Renderer:
         self.IPD = self.camera.data.stereo.interocular_distance
 
         # Set camera variables for proper result
-        self.camera.data.type = 'PANO'
+        # Each cube face must be a plain perspective view. EEVEE used to ignore 'PANO', but
+        # recent Blender versions (confirmed on 5.3) really render it as fisheye, which breaks the stitching.
+        self.camera.data.type = 'PERSP'
         self.camera.data.stereo.convergence_mode = 'PARALLEL'
         self.camera.data.stereo.pivot = 'CENTER'
         # transfer depth of field settings
@@ -450,7 +493,18 @@ class Renderer:
         self.direction_offsets = self.find_direction_offsets()
 
 
-    def cubemap_to_panorama(self, imageList, outputName):
+    def cubemap_to_panorama(self, faces):
+        """ Generator. Stitches the views (arrays) of one eye, returns the pixels of the panorama """
+
+        # load the images into textures. They hold display colors, that must be passed through unchanged
+        textures = []
+        for face in faces:
+            height, width = face.shape[:2]
+            buffer = gpu.types.Buffer('FLOAT', face.size, face.reshape(-1))
+            yield
+            textures.append(gpu.types.GPUTexture((width, height), format='RGBA16F' if self.is_float else 'RGBA8', data=buffer))
+            del buffer
+            yield
 
         # Generate the OpenGL shader
         pos = [(-1.0, -1.0, -1.0),  # left,  bottom, back
@@ -468,14 +522,6 @@ class Renderer:
             "aVertexTextureCoord": coords
         }, indices=vertexIndices)
 
-        # Change the color space of all of the images to Linear
-        # and load them into OpenGL textures
-        textures = []
-        for image in imageList:
-            image.colorspace_settings.name = 'Linear' if bpy.app.version < (4, 0, 0) else 'Linear Rec.709'
-            tex = gpu.texture.from_image(image)
-            textures.append(tex)
-
         # set the size of the final image
         width = self.image_size[0]
         height = self.image_size[1]
@@ -487,62 +533,26 @@ class Renderer:
             fb = gpu.state.active_framebuffer_get()
             fb.clear(color=(0.0, 0.0, 0.0, 0.0))
             self.shader.bind()
-
-            self.shader.uniform_sampler("cubeFrontImage", textures[0])
-            if self.no_side_images:
-                if not self.no_top_bottom_images:
-                    self.shader.uniform_sampler("cubeBottomImage", textures[1])
-                    self.shader.uniform_sampler("cubeTopImage", textures[2])
-                    if not self.no_back_image:
-                        self.shader.uniform_sampler("cubeBackImage", textures[3])
-                else:
-                    if not self.no_back_image:
-                        self.shader.uniform_sampler("cubeBackImage", textures[1]) # for development purpose
-            else:
-                self.shader.uniform_sampler("cubeLeftImage", textures[1])
-                self.shader.uniform_sampler("cubeRightImage", textures[2])
-                if not self.no_top_bottom_images:
-                    self.shader.uniform_sampler("cubeBottomImage", textures[3])
-                    self.shader.uniform_sampler("cubeTopImage", textures[4])
-                    if not self.no_back_image:
-                        self.shader.uniform_sampler("cubeBackImage", textures[5])
-                else:
-                    if not self.no_back_image:
-                        self.shader.uniform_sampler("cubeBackImage", textures[3])
-
-            # new 'gpu' api has no method for setting a TexParamter...
-            # black_color = bgl.Buffer(bgl.GL_FLOAT, [4])
-            # for tex in [bgl.GL_TEXTURE0, bgl.GL_TEXTURE1, bgl.GL_TEXTURE2, bgl.GL_TEXTURE3, bgl.GL_TEXTURE4, bgl.GL_TEXTURE5, bgl.GL_TEXTURE6]:
-            #     bgl.glActiveTexture(tex)
-            #     bgl.glTexParameterf(bgl.GL_TEXTURE_2D, bgl.GL_TEXTURE_MIN_FILTER, bgl.GL_LINEAR)
-            #     bgl.glTexParameterf(bgl.GL_TEXTURE_2D, bgl.GL_TEXTURE_MAG_FILTER, bgl.GL_LINEAR)
-            #     bgl.glTexParameteri(bgl.GL_TEXTURE_2D, bgl.GL_TEXTURE_WRAP_S, bgl.GL_CLAMP_TO_BORDER)
-            #     bgl.glTexParameteri(bgl.GL_TEXTURE_2D, bgl.GL_TEXTURE_WRAP_T, bgl.GL_CLAMP_TO_BORDER)
-            #     bgl.glTexParameterfv(bgl.GL_TEXTURE_2D, bgl.GL_TEXTURE_BORDER_COLOR, black_color)
+            samplers = {'front': "cubeFrontImage", 'left': "cubeLeftImage", 'right': "cubeRightImage",
+                        'bottom': "cubeBottomImage", 'top': "cubeTopImage", 'back': "cubeBackImage"}
+            used = dict(zip(self.directions, textures))
+            for direction, sampler in samplers.items():
+                # Also bind the samplers of views that are not rendered. Otherwise a texture of an earlier render,
+                # which is already freed, can stay bound there and crash Blender (e.g. 180° right after 360°)
+                self.shader.uniform_sampler(sampler, used.get(direction, textures[0]))
 
             # Render the image
             batch.draw(self.shader)
 
             # Read the resulting pixels into a buffer
-            buffer = fb.read_color(0, 0, width, height, 4, 0, 'FLOAT')
+            buffer = fb.read_color(0, 0, width, height, 4, 0, 'FLOAT' if self.is_float else 'UBYTE')
             buffer.dimensions = width * height * 4
 
         # Unload the offscreen texture
         offscreen.free()
-
-        # Remove the cubemap textures:
         del textures
-        for image in imageList:
-            bpy.data.images.remove(image)
-
-        # Copy the pixels from the buffer to an image object
-        if not outputName in bpy.data.images.keys():
-            bpy.data.images.new(outputName, width, height, float_buffer=self.is_float, alpha=self.has_alpha)
-        imageRes = bpy.data.images[outputName]
-        imageRes.file_format = self.fformat
-        imageRes.scale(width, height)
-        imageRes.pixels.foreach_set(buffer)
-        return imageRes
+        yield
+        return np.array(buffer, dtype=np.float32 if self.is_float else np.uint8).reshape(height, width, 4)
 
 
     def find_direction_offsets(self):
@@ -600,7 +610,7 @@ class Renderer:
     def clean_up(self, context):
 
         # Reset all the variables that were changed
-        context.view_layer.objects.active = self.viewlayer_active_object_origin
+        self.threads.shutdown(wait=True)
         context.scene.camera = self.camera_origin
         camera = self.camera.data
         bpy.data.objects.remove(self.camera)
@@ -622,98 +632,90 @@ class Renderer:
         self.createdFiles.clear()
 
 
-    def render_image(self, direction):
+    def load_pixels(self, path):
+        """ Start loading a rendered view, returns a future """
+        if self.tmpfile_format == 'TARGA_RAW':
+            return self.threads.submit(read_tga, path)
+        # other formats need Blender's image API, which must not be used in threads
+        image = bpy.data.images.load(path)
+        image.colorspace_settings.name = 'Linear' if bpy.app.version < (4, 0, 0) else 'Linear Rec.709'
+        pixels = np.empty((image.size[1], image.size[0], 4), dtype=np.float32)
+        image.pixels.foreach_get(pixels.ravel())
+        bpy.data.images.remove(image)
+        future = Future()
+        future.set_result(pixels)
+        return future
 
-        # Render the image and load it into the script
+
+    def render_image(self, direction):
+        """ Generator. Renders one view, returns functions that give its pixels for each eye """
+
         name = f'temp_img_store_{os.getpid()}_{direction}'
         org_filepath = self.scene.render.filepath
         org_file_format = self.scene.render.image_settings.file_format
-        self.scene.render.image_settings.file_format = self.tmpfile_format
 
-        if self.is_stereo:
-            nameL = name + '_L'
-            nameR = name + '_R'
-            if nameL in bpy.data.images:
-                bpy.data.images.remove(bpy.data.images[nameL])
-            if nameR in bpy.data.images:
-                bpy.data.images.remove(bpy.data.images[nameR])
+        def render(suffix):
+            path = self.tmpdir + name + suffix + self.tmpfext
+            self.scene.render.filepath = path
+            self.createdFiles.add(path)
+            yield RENDER
+            return self.load_pixels(path)
+
+        try:
+            self.scene.render.image_settings.file_format = self.tmpfile_format
+
+            if not self.is_stereo:
+                image = yield from render('')
+                return (image.result,)
 
             if self.seamless and direction in {'right', 'left'}:
                 # If rendering for VR, render the side images separately to avoid seams
-
-                self.scene.render.use_multiview = False
                 tmp_loc = list(self.camera.location)
                 camera_angle = self.direction_offsets['front'][2]
-                self.camera.location = [tmp_loc[0]+(0.5*self.IPD*cos(camera_angle)),\
-                                        tmp_loc[1]+(0.5*self.IPD*sin(camera_angle)),\
-                                        tmp_loc[2]]
+                images = []
+                try:
+                    self.scene.render.use_multiview = False
+                    for suffix, side in (('_L', 0.5), ('_R', -0.5)):
+                        self.camera.location = [tmp_loc[0]+(side*self.IPD*cos(camera_angle)),\
+                                                tmp_loc[1]+(side*self.IPD*sin(camera_angle)),\
+                                                tmp_loc[2]]
+                        images.append((yield from render(suffix)))
+                finally:
+                    self.scene.render.use_multiview = True
+                    self.camera.location = tmp_loc
+                return images[0].result, images[1].result
 
-                self.scene.render.filepath = self.tmpdir + nameL + self.tmpfext
-                bpy.ops.render.render(write_still=True)
-                self.createdFiles.add(self.scene.render.filepath)
-                renderedImageL = bpy.data.images.load(self.scene.render.filepath)
-                renderedImageL.name = nameL
+            # Split the render into two images
+            image = yield from render('')
 
-                self.camera.location = [tmp_loc[0]-(0.5*self.IPD*cos(camera_angle)),\
-                                        tmp_loc[1]-(0.5*self.IPD*sin(camera_angle)),\
-                                        tmp_loc[2]]
+            def lower():
+                pixels = image.result()
+                return pixels[:pixels.shape[0]//2]
 
-                self.scene.render.filepath = self.tmpdir + nameR + self.tmpfext
-                bpy.ops.render.render(write_still=True)
-                print(self.scene.render.filepath)
-                self.createdFiles.add(self.scene.render.filepath)
-                renderedImageR = bpy.data.images.load(self.scene.render.filepath)
-                renderedImageR.name = nameR
+            def upper():
+                pixels = image.result()
+                return pixels[pixels.shape[0]//2:]
 
-                self.scene.render.use_multiview = True
-                self.camera.location = tmp_loc
+            return (upper, lower) if self.seamless and direction == 'back' else (lower, upper)
+        finally:
+            self.scene.render.filepath = org_filepath
+            self.scene.render.image_settings.file_format = org_file_format
 
-            else:
-                if name in bpy.data.images:
-                    bpy.data.images.remove(bpy.data.images[name])
-                if nameL in bpy.data.images:
-                    bpy.data.images.remove(bpy.data.images[nameL])
-                if nameR in bpy.data.images:
-                    bpy.data.images.remove(bpy.data.images[nameR])
-                self.scene.render.filepath = self.tmpdir + name + self.tmpfext
-                bpy.ops.render.render(write_still=True)
-                self.createdFiles.add(self.scene.render.filepath)
-                renderedImage =  bpy.data.images.load(self.scene.render.filepath)
-                renderedImage.name = name
-                renderedImage.colorspace_settings.name = 'Linear' if bpy.app.version < (4, 0, 0) else 'Linear Rec.709'
-                imageLen = len(renderedImage.pixels)
-                renderedImageL = bpy.data.images.new(nameL, self.scene.render.resolution_x, self.scene.render.resolution_y, float_buffer=self.is_float, alpha=self.has_alpha)
-                renderedImageR = bpy.data.images.new(nameR, self.scene.render.resolution_x, self.scene.render.resolution_y, float_buffer=self.is_float, alpha=self.has_alpha)
 
-                # Split the render into two images
-                buff = np.empty((imageLen,), dtype=np.float32)
-                renderedImage.pixels.foreach_get(buff)
-                if self.seamless and direction == 'back':
-                    renderedImageL.pixels.foreach_set(buff[imageLen//2:])
-                    renderedImageR.pixels.foreach_set(buff[:imageLen//2])
-                else:
-                    renderedImageR.pixels.foreach_set(buff[imageLen//2:])
-                    renderedImageL.pixels.foreach_set(buff[:imageLen//2])
-                renderedImageL.pack()
-                renderedImageR.pack()
-                bpy.data.images.remove(renderedImage)
-        else:
-            if name in bpy.data.images:
-                bpy.data.images.remove(bpy.data.images[name])
-
-            self.scene.render.filepath = self.tmpdir + name + self.tmpfext
-            bpy.ops.render.render(write_still=True)
-            self.createdFiles.add(self.scene.render.filepath)
-            renderedImageL = bpy.data.images.load(self.scene.render.filepath)
-            renderedImageL.name = name
-            renderedImageR = None
-
-        self.scene.render.filepath = org_filepath
-        self.scene.render.image_settings.file_format = org_file_format
-        return renderedImageL, renderedImageR
+    @property
+    def directions(self):
+        directions = ['front']
+        if not self.no_side_images:
+            directions += ['left', 'right']
+        if not self.no_top_bottom_images:
+            directions += ['bottom', 'top']
+        if not self.no_back_image:
+            directions += ['back']
+        return directions
 
 
     def render_images(self):
+        """ Generator. Returns the views of each eye in the order of self.directions """
 
         # update focus distance if focus object is set
         if self.camera.data.dof.use_dof and self.camera_origin.data.dof.focus_object is not None:
@@ -722,83 +724,122 @@ class Renderer:
             self.camera.data.dof.focus_distance = abs((icm @ focus_location).z)
 
         # Render the images for every direction
-        image_list_l = []
-        image_list_r = []
-
-        directions = ['front']
-        if not self.no_side_images:
-            directions += ['left', 'right']
-        if not self.no_top_bottom_images:
-            directions += ['bottom', 'top']
-        if not self.no_back_image:
-            directions += ['back']
-
+        views = []
         self.direction_offsets = self.find_direction_offsets()
-        for direction in reversed(directions): # I want the results of the front camera to remain in the render window... just that.
+        for direction in reversed(self.directions): # I want the results of the front camera to remain in the render window... just that.
             self.set_camera_direction(direction)
-            imgl, imgr = self.render_image(direction)
-            image_list_l.insert(0, imgl)
-            image_list_r.insert(0, imgr)
+            views.insert(0, (yield from self.render_image(direction)))
+            if self.on_view:
+                self.on_view()
 
-        return image_list_l, image_list_r
+        return list(zip(*views))
 
 
-    def render_and_save(self):
+    def render_frame(self):
+        """
+        Generator. Renders the current frame and starts saving it.
+        It yields RENDER when bpy.ops.render.render must run, a future to wait for,
+        or None where the caller may handle events.
+        """
 
-        frame_step = self.scene.frame_step
-
-        # Render the images and return their names
-        imageList, imageList2 = self.render_images()
         if self.is_animation:
-            image_name = f"frame{self.scene.frame_current:06d}{self.fext}"
+            path = self.scene.render.frame_path(frame=self.scene.frame_current)
         else:
-            image_name = f"{os.path.splitext(bpy.path.basename(bpy.data.filepath))[0]} {self.start_time}{self.fext}"
+            # next to the animation, but under a name that is no frame of it
+            path = os.path.join(os.path.dirname(self.scene.render.frame_path()),
+                                f"{os.path.splitext(bpy.path.basename(bpy.data.filepath))[0]} {self.start_time}{self.fext}")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
 
-        start_time = time.time()
-        # Convert the rendered images to equirectangular projection image and save it to the disk
-        if self.is_stereo:
-            leftImage = self.cubemap_to_panorama(imageList, "Render Left")
-            rightImage = self.cubemap_to_panorama(imageList2, "Render Right")
+        # Convert the rendered images to equirectangular projection images
+        eyes = []
+        for views in (yield from self.render_images()):
+            faces = []
+            for view in views:
+                face = self.threads.submit(lambda view=view: np.ascontiguousarray(view()))
+                yield face
+                faces.append(face.result())
+            eyes.append((yield from self.cubemap_to_panorama(faces)))
+            del faces
 
-            # If it doesn't already exist, create an image object to store the resulting render
-            if not image_name in bpy.data.images.keys():
-                imageResult = bpy.data.images.new(image_name, leftImage.size[0], 2 * leftImage.size[1], float_buffer=self.is_float, alpha=self.has_alpha)
-
-            imageResult = bpy.data.images[image_name]
-            imageResult.file_format = self.fformat
-            img1arr = np.empty((leftImage.size[1], 4 * leftImage.size[0]), dtype=np.float32)
-            leftImage.pixels.foreach_get(img1arr.ravel())
-            img2arr = np.empty((rightImage.size[1], 4 * rightImage.size[0]), dtype=np.float32)
-            rightImage.pixels.foreach_get(img2arr.ravel())
-            if self.sidebyside:
-                imageResult.scale(2*leftImage.size[0], leftImage.size[1])
-                if self.use_sidebyside_crosseyed:
-                    imageResult.pixels.foreach_set(np.concatenate((img1arr, img2arr), axis=1).ravel())
-                else:
-                    imageResult.pixels.foreach_set(np.concatenate((img2arr, img1arr), axis=1).ravel())
-            else:
-                imageResult.scale(leftImage.size[0], 2*leftImage.size[1])
-                if self.scene.eeVR.isTopRightEye:
-                    imageResult.pixels.foreach_set(np.concatenate((img2arr, img1arr)).ravel())
-                else:
-                    imageResult.pixels.foreach_set(np.concatenate((img1arr, img2arr)).ravel())
-            bpy.data.images.remove(leftImage)
-            bpy.data.images.remove(rightImage)
-
+        # the previous frame must be done before this one, to limit the memory usage
+        yield from self.finish_saving()
+        if self.fformat == 'PNG' and self.color_mode in {'RGB', 'RGBA'} \
+                and self.scene.render.image_settings.color_depth == '8':
+            self.saving = self.threads.submit(self.save_png, path, eyes, self.png_tags(),
+                                              round(self.scene.render.image_settings.compression * 9 / 100))
         else:
-            imageResult = self.cubemap_to_panorama(imageList, "RenderResult")
+            self.save_image(path, self.join_eyes(eyes))
 
-        save_start_time = time.time()
-        if self.is_animation:
-            imageResult.filepath_raw = self.path+self.folder_name+image_name
-            imageResult.save()
-            self.scene.frame_set(self.scene.frame_current+frame_step)
-        else:
-            imageResult.filepath_raw = self.path+image_name
-            imageResult.save()
 
-        print(f'''Saved '{imageResult.filepath_raw} float:{self.is_float} alpha:{self.has_alpha}'
- Time : {round(time.time() - start_time, 2)} seconds (Saving : {round(time.time() - save_start_time, 2)} seconds)
- ''')
+    def finish_saving(self):
+        """ Generator. Waits until the last frame is on the disk """
+        if self.saving:
+            yield self.saving
+            saving, self.saving = self.saving, None
+            saving.result()
 
-        bpy.data.images.remove(imageResult)
+
+    def run(self, steps):
+        """ Run one of the generators in one go, this blocks Blender """
+        for step in steps:
+            if step == RENDER:
+                bpy.ops.render.render(write_still=True)
+            elif step is not None:
+                step.result()
+
+
+    def join_eyes(self, eyes):
+        if len(eyes) == 1:
+            return eyes[0]
+        left, right = eyes
+        if self.sidebyside:
+            return np.concatenate((left, right) if self.use_sidebyside_crosseyed else (right, left), axis=1)
+        return np.concatenate((right, left) if self.scene.eeVR.isTopRightEye else (left, right))
+
+
+    def png_tags(self):
+        """ Let Blender write a tiny PNG and take over the chunks that describe its colors """
+        if not hasattr(self, '_png_tags'):
+            path = f'{self.tmpdir}temp_img_store_{os.getpid()}_tags.png'
+            image = bpy.data.images.new('eeVR_tags', 1, 1, alpha=self.has_alpha)
+            try:
+                image.file_format = 'PNG'
+                image.filepath_raw = path
+                image.save()
+            finally:
+                bpy.data.images.remove(image)
+            self.createdFiles.add(path)
+            with open(path, 'rb') as f:
+                data = f.read()
+            tags, pos = b'', 8
+            while pos < len(data):
+                end = pos + 12 + struct.unpack('>I', data[pos:pos+4])[0]
+                if data[pos+4:pos+8] in {b'cICP', b'iCCP', b'sRGB', b'gAMA', b'cHRM'}:
+                    tags += data[pos:end]
+                pos = end
+            self._png_tags = tags
+        return self._png_tags
+
+
+    def save_png(self, path, eyes, tags, level):
+        """ Runs in a thread """
+        pixels = self.join_eyes(eyes)
+        write_png(path, pixels if self.has_alpha else pixels[..., :3], tags, level)
+        self.saved += 1
+
+
+    def save_image(self, path, pixels):
+        """ Save with Blender's image API. It supports all formats, but only in the main thread """
+        if pixels.dtype == np.uint8:
+            pixels = pixels.astype(np.float32) / 255
+        partial = os.path.join(os.path.dirname(path), 'partial_' + os.path.basename(path))
+        image = bpy.data.images.new('eeVR_result', pixels.shape[1], pixels.shape[0], float_buffer=self.is_float, alpha=self.has_alpha)
+        try:
+            image.file_format = self.fformat
+            image.pixels.foreach_set(pixels.ravel())
+            image.filepath_raw = partial
+            image.save()
+        finally:
+            bpy.data.images.remove(image)
+        os.replace(partial, path)
+        self.saved += 1

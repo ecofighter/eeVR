@@ -2,27 +2,28 @@
 
 # pylint: disable=import-error
 
-import os
-import time
-from datetime import datetime
 from math import radians, degrees
 
 if "bpy" in locals():
     import importlib
     importlib.reload(renderer)
+    importlib.reload(common)
+    importlib.reload(interactive)
+    importlib.reload(background)
 else:
     from . import renderer
-
-from .renderer import Renderer
+    from . import common
+    from . import interactive
+    from . import background
 
 import bpy
-from bpy.types import Context, Operator, Panel
+from bpy.types import Context, Panel
 
 bl_info = {
     "name": "eeVR",
     "description": "Render in different projections using Eevee engine",
     "author": "EternalTrail",
-    "version": (1, 0, 1),
+    "version": (1, 5, 0),
     "blender": (3, 6, 0),
     "location": "Properties > Render Tab (Available when EEVEE or Workbench)",
     "wiki_url": "https://github.com/EternalTrail/eeVR",
@@ -30,121 +31,6 @@ bl_info = {
     "support": "COMMUNITY",
     "category": "Render",
 }
-
-
-def has_invalid_condition(self : 'Operator', context : 'Context'):
-    if context.scene.camera == None:
-        self.report({'ERROR'}, "eeVR ERROR : Scene camera is not set.")
-        return True
-    if context.active_object != None and context.active_object.mode != 'OBJECT':
-        self.report({'ERROR'}, "eeVR ERROR : Active object's mode is not object mode.")
-        return True
-    return False
-
-
-class RenderImage(Operator):
-    """Render out the animation"""
-
-    bl_idname = 'eevr.render_image'
-    bl_label = "Render a single frame"
-
-    def execute(self, context):
-        print("eeVR: execute")
-
-        if has_invalid_condition(self, context):
-            return {'FINISHED'}
-
-        renderer = Renderer(context, False)
-        now = time.time()
-        try:
-            renderer.render_and_save()
-        finally:
-            renderer.clean_up(context)
-
-        print(f"eeVR: {round(time.time() - now, 2)} seconds")
-
-        return {'FINISHED'}
-
-
-class RenderAnimation(Operator):
-    """Render out the animation"""
-
-    bl_idname = 'eevr.render_animation'
-    bl_label = "Render the animation"
-
-    def __del__(self):
-        print("eeVR: end")
-
-    def modal(self, context, event):
-        if event.type in {'ESC'}:
-            self.cancel(context)
-            return {'CANCELLED'}
-
-        if event.type == 'TIMER':
-            wm = context.window_manager
-            wm.event_timer_remove(self.timer)
-
-            if context.scene.eeVR.cancel:
-                self.cancel(context)
-                return {'CANCELLED'}
-
-            if context.scene.frame_current <= self.frame_end:
-                print(f"eeVR: Rendering frame {context.scene.frame_current}")
-                now = time.time()
-                try:
-                    self.renderer.render_and_save()
-                except Exception as e:
-                    self.clean(context)
-                    raise e
-                print(f"eeVR: {round(time.time() - now, 2)} seconds")
-                self.timer = wm.event_timer_add(0.1, window=context.window)
-            else:
-                self.clean(context)
-                return {'FINISHED'}
-
-        return {'PASS_THROUGH'}
-
-    def execute(self, context):
-        print("eeVR: execute")
-
-        if has_invalid_condition(self, context):
-            return {'FINISHED'}
-
-        context.scene.eeVR.cancel = False
-
-        # knowing it's animation, creates folder outside vrrender class, pass folder name to it
-        start_time = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
-        folder_name = f"{os.path.splitext(bpy.path.basename(bpy.data.filepath))[0]} {start_time}/"
-        path = bpy.path.abspath(context.preferences.filepaths.render_output_directory)
-        os.makedirs(path+folder_name, exist_ok=True)
-        self.renderer = Renderer(context, True, folder_name)
-
-        self.frame_end = context.scene.frame_end
-        frame_start = context.scene.frame_start
-        context.scene.frame_set(frame_start)
-        wm = context.window_manager
-        self.timer = wm.event_timer_add(5, window=context.window)
-        wm.modal_handler_add(self)
-        return {'RUNNING_MODAL'}
-
-    def cancel(self, context):
-        print("eeVR: cancel")
-        self.clean(context)
-
-    def clean(self, context):
-        self.renderer.clean_up(context)
-        context.scene.eeVR.cancel = True
-
-
-class Cancel(Operator):
-    """Render out the animation"""
-
-    bl_idname = 'eevr.render_cancel'
-    bl_label = "Cancel the render"
-
-    def execute(self, context):
-        context.scene.eeVR.cancel = True
-        return {'FINISHED'}
 
 
 class RenderPanel(Panel):
@@ -200,11 +86,24 @@ class RenderPanel(Panel):
             col.label(icon='ERROR', text="eeVR cannot support stereo over 180° fov correctly.")
         layout.separator()
         col = layout.column()
-        col.operator(RenderImage.bl_idname, icon="RENDER_STILL", text="Render Image")
-        col.operator(RenderAnimation.bl_idname, icon="RENDER_ANIMATION", text="Render Animation")
-        if not props.cancel:
-            col.operator(Cancel.bl_idname, text="Cancel")
-            col.label(text=f"Rendering frame {context.scene.frame_current}")
+        for job, cancel in ((interactive.job, interactive.Cancel), (background.job, background.CancelBackground)):
+            if job.running:
+                job.draw(col)
+                col.operator(cancel.bl_idname, icon="CANCEL", text="Cancel")
+                return
+        # the same options as in the Output properties
+        col.prop(context.scene.render, 'filepath', text="Output")
+        col.prop(context.scene.render, 'use_overwrite', text="Overwrite Existing Frames")
+        col.prop(props, 'backgroundRender')
+        col.operator(interactive.RenderImage.bl_idname, icon="RENDER_STILL", text="Render Image")
+        if props.backgroundRender:
+            if bpy.data.is_dirty:
+                col.label(icon='INFO', text="Save the file before rendering in a separate process")
+            col.operator(background.RenderBackground.bl_idname, icon="RENDER_ANIMATION", text="Render Animation")
+            background.job.draw(col)
+        else:
+            col.operator(interactive.RenderAnimation.bl_idname, icon="RENDER_ANIMATION", text="Render Animation")
+            interactive.job.draw(col)
 
 
 # eeVR's properties
@@ -367,6 +266,13 @@ class Properties(bpy.types.PropertyGroup):
         name="Top is RightEye",
     )
 
+    backgroundRender: bpy.props.BoolProperty(
+        description="Render the animation in another Blender process, so that you can keep working in this one."\
+         " This is slower and needs more video memory",
+        default=False,
+        name="Render in Separate Process (Keep Editing)",
+    )
+
     trueTopBottom: bpy.props.BoolProperty(
         name="TrueTopBottom",
         default=False
@@ -444,11 +350,18 @@ class Preferences(bpy.types.AddonPreferences):
 
 
 # REGISTER
-register, unregister = bpy.utils.register_classes_factory((
-    Properties,
-    RenderPanel,
-    RenderImage,
-    RenderAnimation,
-    Cancel,
-    Preferences,
-))
+classes = (Properties, RenderPanel, Preferences)
+
+
+def register():
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    interactive.register()
+    background.register()
+
+
+def unregister():
+    background.unregister()
+    interactive.unregister()
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)
