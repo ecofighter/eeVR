@@ -1,0 +1,18 @@
+schema_version = "1.0.0"
+
+id = "eevr"
+version = "1.5.1"
+name = "eeVR"
+tagline = "Render VR180, 360° and dome images with EEVEE"
+maintainer = "ecofighter"
+type = "add-on"
+website = "https://github.com/ecofighter/eeVR"
+tags = ["Render"]
+
+# Blender 3.6 - 4.1 install the same zip as a legacy add-on, see bl_info in __init__.py
+blender_version_min = "4.2.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Save rendered images, temporary files and the render progress"

@@ -5,8 +5,9 @@ Blender addon to render 360° and 180° images and videos in eevee engine with s
 ## Getting Started
 
 You will need to get [**Blender 3.6 or higher**](https://www.blender.org), install it, download the zip file from this GitHub,
-load the addon into Blender by installing the zip file in Blender Preferences > Add-ons > Install,
-search for "eeVR" under the Community tab and click the checkbox to enable it.
+load the addon into Blender by installing the zip file in Blender Preferences > Add-ons > Install from Disk
+(Install in versions before 4.2), search for "eeVR" and click the checkbox to enable it.
+In Blender 4.2 or higher it is installed as an extension. Remove an older eeVR first, if it was installed as a legacy add-on.
 A eeVR panel will appear in the Properties' **Render tab**, FOV value adjustment, and buttons for rendering stills and animations.
 **The rendered images/image sequences will be stored at the path of the Output properties**.
 
